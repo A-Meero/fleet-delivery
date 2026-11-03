@@ -1,0 +1,16 @@
+# Caddy HTTPS front end. install.ps1 generates the real Caddyfile from this template.
+{
+	# Caddy's own local certificate authority is used (tls internal). Phones must trust its root certificate once.
+	log {
+		output file __LOGDIR__/caddy.log {
+			roll_size 10MB
+			roll_keep 5
+		}
+	}
+}
+
+https://__HOST__ {
+	tls internal
+	encode gzip
+	reverse_proxy 127.0.0.1:3000
+}
