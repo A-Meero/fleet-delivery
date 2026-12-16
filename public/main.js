@@ -43,8 +43,8 @@ FD.renderSite = async (name, arg) => {
   if (FD.stopScanner) { FD.stopScanner(); FD.stopScanner = null; }
   const box = h('main', { class: 'content' });
   const tabs = [['home', 'Confirm Delivery'], ['recent', 'Recent Deliveries'], ['sync', 'Synchronization'], ['account', 'Account']];
-  const active = name === 'scan' || name === 'confirm' || name === 'result' ? 'home' : name;
-  FD.mount(h('header', { class: 'top' }, h('strong', {}, 'Fleet Delivery'), h('span', { class: 'muted' }, FD.me.location_name || '')), Site.statusEl, box,
+  const active = name === 'scan' || name === 'pickloc' || name === 'confirm' || name === 'result' ? 'home' : name;
+  FD.mount(h('header', { class: 'top' }, h('strong', {}, 'Fleet Delivery'), h('span', { class: 'muted' }, Site.locationNames())), Site.statusEl, box,
     h('nav', { class: 'bottom', 'aria-label': 'Main' }, tabs.map(([k, l]) => h('button', { class: k === active ? 'on' : '', 'aria-current': k === active ? 'page' : null, onclick: () => Site.go(k) }, l))));
   try { await Site.views[name](box, arg); } catch (e) { box.append(FD.alert(e.message)); }
   Site.renderStatus();
@@ -56,7 +56,7 @@ FD.route = async () => {
   if (!FD.me) return FD.loginView();
   if (FD.me.role === 'site_user') {
     Site.startBackground();
-    if (deepToken) { const t = deepToken; deepToken = null; return Site.go('confirm', { token: t }); }
+    if (deepToken) { const t = deepToken; deepToken = null; return Site.afterScan(t); }
     return Site.go(['recent', 'sync', 'account'].includes(Site.current) ? Site.current : 'home');
   }
   const page = ADMIN_PAGES.find(([k]) => k === location.hash.slice(1)) ? location.hash.slice(1) : 'dashboard';

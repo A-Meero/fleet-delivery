@@ -44,6 +44,7 @@ function createApp(cfg) {
   // ---------- auth ----------
   const meOut = (req) => {
     const u = db.prepare('SELECT u.id,u.name,u.username,u.role,u.assigned_location_id,l.name AS location_name FROM users u LEFT JOIN locations l ON l.id=u.assigned_location_id WHERE u.id=?').get(req.user.id);
+    u.locations = u.role === 'site_user' ? svc.userLocations(u.id).map((l) => ({ id: l.id, name: l.name, code: l.code, is_active: !!l.is_active })) : [];
     return { user: u, csrf: req.session.csrf, settings: settingsOut() };
   };
   app.post('/api/login', loginLimit, wrap((req, res) => {
@@ -70,12 +71,12 @@ function createApp(cfg) {
   // ---------- site user ----------
   app.get('/api/reference', ...S, wrap((req) => svc.reference(req.user)));
   app.post('/api/scan', ...S, scanLimit, wrap((req) => {
-    const view = svc.scan(req.user, req.body?.token), truck = svc.truckByToken(req.body?.token);
-    if (truck && truck.route_id) return { ...view, duplicate_warning: null, trip: trips.preview(req.user, truck) };   // route trucks follow the trip steps
+    const view = svc.scan(req.user, req.body?.token, req.body?.location_id), truck = svc.truckByToken(req.body?.token);
+    if (truck && truck.route_id) return { ...view, duplicate_warning: null, trip: trips.preview(req.user, truck, req.body?.location_id) };   // route trucks follow the trip steps
     return view;
   }));
   app.post('/api/deliveries', ...S, scanLimit, wrap((req) => {
-    const args = { qr_token: req.body?.token, client_record_id: req.body?.client_record_id }, truck = svc.truckByToken(args.qr_token);
+    const args = { qr_token: req.body?.token, client_record_id: req.body?.client_record_id, location_id: req.body?.location_id }, truck = svc.truckByToken(args.qr_token);
     return truck && truck.route_id ? trips.confirm(req.user, args) : svc.confirmOnline(req.user, args);
   }));
   app.post('/api/sync', ...S, wrap((req) => ({ results: svc.sync(req.user, req.body?.records) })));
@@ -110,7 +111,7 @@ function createApp(cfg) {
 
   // ---------- admin: locations ----------
   const locFields = { fn: (b) => ({ name: str(b.name, 'name', { max: 80 }), code: str(b.code, 'code', { max: 30 }), description: str(b.description, 'description', { max: 300, required: false }) }) };
-  app.get('/api/admin/locations', ...A, wrap(() => ({ items: db.prepare(`SELECT l.*, (SELECT COUNT(*) FROM users u WHERE u.assigned_location_id=l.id AND u.is_active=1) AS active_users FROM locations l ORDER BY name`).all().map((l) => ({ ...l, is_active: !!l.is_active })) })));
+  app.get('/api/admin/locations', ...A, wrap(() => ({ items: db.prepare(`SELECT l.*, (SELECT COUNT(*) FROM users u WHERE u.is_active=1 AND (u.assigned_location_id=l.id OR EXISTS (SELECT 1 FROM user_locations ul WHERE ul.user_id=u.id AND ul.location_id=l.id))) AS active_users FROM locations l ORDER BY name`).all().map((l) => ({ ...l, is_active: !!l.is_active })) })));
   app.post('/api/admin/locations', ...A, wrap((req) => saveSimple('locations', 'location', locFields, req)));
   app.put('/api/admin/locations/:id', ...A, wrap((req) => saveSimple('locations', 'location', locFields, req, +req.params.id)));
 
@@ -271,7 +272,7 @@ function createApp(cfg) {
   function routeFull(id) {
     const r = db.prepare('SELECT * FROM routes WHERE id=?').get(id);
     const stops = db.prepare(`SELECT rs.position, rs.location_id, l.name AS location_name, l.is_active AS location_active, rs.scan_mode, rs.max_minutes, rs.min_minutes,
-      (SELECT COUNT(*) FROM users u WHERE u.assigned_location_id = rs.location_id AND u.role='site_user' AND u.is_active=1) AS active_users
+      (SELECT COUNT(*) FROM users u WHERE u.role='site_user' AND u.is_active=1 AND (u.assigned_location_id = rs.location_id OR EXISTS (SELECT 1 FROM user_locations ul WHERE ul.user_id=u.id AND ul.location_id=rs.location_id))) AS active_users
       FROM route_stops rs JOIN locations l ON l.id = rs.location_id WHERE rs.route_id=? ORDER BY rs.position`).all(id).map((s) => ({ ...s, location_active: !!s.location_active }));
     return { id: r.id, name: r.name, description: r.description, is_active: !!r.is_active, stops, trucks: db.prepare('SELECT truck_code FROM trucks WHERE route_id=? ORDER BY truck_code').all(id).map((t) => t.truck_code) };
   }
@@ -313,19 +314,34 @@ function createApp(cfg) {
   });
 
   // ---------- admin: users ----------
-  const userOut = (u) => ({ id: u.id, name: u.name, username: u.username, role: u.role, assigned_location_id: u.assigned_location_id, location_name: u.location_name, is_active: !!u.is_active });
+  // A site user can be assigned to several locations; assigned_location_id is their main one (always among them).
+  const locsOf = (id) => svc.userLocations(id).map((l) => ({ id: l.id, name: l.name, is_active: !!l.is_active }));
+  const userOut = (u) => { const locs = u.role === 'site_user' ? locsOf(u.id) : [];
+    return { id: u.id, name: u.name, username: u.username, role: u.role, assigned_location_id: u.assigned_location_id, location_name: u.location_name, location_ids: locs.map((l) => l.id), locations: locs, is_active: !!u.is_active }; };
   const UQ = 'SELECT u.*, l.name AS location_name FROM users u LEFT JOIN locations l ON l.id=u.assigned_location_id';
   app.get('/api/admin/users', ...A, wrap(() => ({ items: db.prepare(UQ + ' ORDER BY u.role, u.name').all().map(userOut) })));
   const needLoc = (id) => { const n = toId(id); if (!Number.isInteger(n) || !db.prepare('SELECT 1 FROM locations WHERE id=?').get(n)) throw bad('Choose a location'); return n; };
+  // location_ids: the user's locations (at least one). An older client may send only assigned_location_id: that becomes the only location.
+  const needLocs = (b) => {
+    const raw = b.location_ids !== undefined ? b.location_ids : b.assigned_location_id !== undefined ? [b.assigned_location_id] : undefined;
+    if (raw === undefined) return undefined;
+    if (!Array.isArray(raw) || !raw.length || raw.length > 500) throw bad('Choose at least one location');
+    return [...new Set(raw.map(needLoc))];
+  };
+  const mainOf = (ids, ...prefs) => prefs.map(toId).find((p) => ids.includes(p)) ?? ids[0];
+  const setUserLocs = (id, ids) => { db.prepare('DELETE FROM user_locations WHERE user_id=?').run(id); const ins = db.prepare('INSERT INTO user_locations(user_id,location_id) VALUES(?,?)'); for (const l of ids) ins.run(id, l); };
   app.post('/api/admin/users', ...A, wrap((req) => {   // creates site users only; admins are provisioned via CLI
     const b = req.body || {};
     checkPasswordPolicy(b.password);
-    const row = { name: str(b.name, 'name', { max: 80 }), username: str(b.username, 'username', { max: 60 }), loc: needLoc(b.assigned_location_id) };
+    const row = { name: str(b.name, 'name', { max: 80 }), username: str(b.username, 'username', { max: 60 }), locs: needLocs(b) };
+    if (!row.locs) throw bad('Choose at least one location');
+    row.loc = mainOf(row.locs, b.assigned_location_id);
     try {
       return db.transaction(() => {
         const now = nowIso();
         const r = db.prepare("INSERT INTO users(name,username,password_hash,role,assigned_location_id,is_active,created_at,updated_at) VALUES(?,?,?,'site_user',?,1,?,?)").run(row.name, row.username, hashPassword(b.password), row.loc, now, now);
-        audit(req.user.id, 'user.create', 'user', r.lastInsertRowid, null, { name: row.name, username: row.username, role: 'site_user', assigned_location_id: row.loc });
+        setUserLocs(Number(r.lastInsertRowid), row.locs);
+        audit(req.user.id, 'user.create', 'user', r.lastInsertRowid, null, { name: row.name, username: row.username, role: 'site_user', assigned_location_id: row.loc, location_ids: row.locs });
         return userOut(db.prepare(UQ + ' WHERE u.id=?').get(r.lastInsertRowid));
       })();
     } catch (e) { if (isConstraint(e)) throw new HttpError(409, 'Username already exists'); throw e; }
@@ -334,15 +350,20 @@ function createApp(cfg) {
     const id = +req.params.id, b = req.body || {};
     const before = db.prepare('SELECT * FROM users WHERE id=?').get(id);
     if (!before) throw new HttpError(404, 'User not found');
+    const beforeLocs = before.role === 'site_user' ? locsOf(id).map((l) => l.id) : [];
+    const locs = before.role === 'site_user' ? needLocs(b) ?? beforeLocs : beforeLocs;
     const upd = { name: b.name !== undefined ? str(b.name, 'name', { max: 80 }) : before.name,
-      assigned_location_id: before.role === 'site_user' && b.assigned_location_id !== undefined ? needLoc(b.assigned_location_id) : before.assigned_location_id,
+      assigned_location_id: before.role === 'site_user' ? mainOf(locs, b.assigned_location_id, before.assigned_location_id) : before.assigned_location_id,
+      location_ids: locs,
       is_active: b.is_active !== undefined ? (b.is_active ? 1 : 0) : before.is_active };
     if (before.role === 'admin' && !upd.is_active && db.prepare("SELECT COUNT(*) c FROM users WHERE role='admin' AND is_active=1 AND id<>?").get(id).c === 0) throw new HttpError(409, 'Cannot deactivate the last active administrator');
     db.transaction(() => {
       db.prepare('UPDATE users SET name=?,assigned_location_id=?,is_active=?,updated_at=? WHERE id=?').run(upd.name, upd.assigned_location_id, upd.is_active, nowIso(), id);
+      if (before.role === 'site_user') setUserLocs(id, locs);
       if (!upd.is_active) db.prepare('DELETE FROM sessions WHERE user_id=?').run(id);
-      const act = before.assigned_location_id !== upd.assigned_location_id ? 'user.location_change' : before.is_active !== upd.is_active ? 'user.active_change' : 'user.update';
-      audit(req.user.id, act, 'user', id, { name: before.name, assigned_location_id: before.assigned_location_id, is_active: before.is_active }, upd);
+      const sameLocs = beforeLocs.length === locs.length && beforeLocs.every((l) => locs.includes(l));
+      const act = before.assigned_location_id !== upd.assigned_location_id || !sameLocs ? 'user.location_change' : before.is_active !== upd.is_active ? 'user.active_change' : 'user.update';
+      audit(req.user.id, act, 'user', id, { name: before.name, assigned_location_id: before.assigned_location_id, location_ids: beforeLocs, is_active: before.is_active }, upd);
       if (b.new_password) {
         checkPasswordPolicy(b.new_password);
         db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(hashPassword(b.new_password), id);

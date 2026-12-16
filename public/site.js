@@ -15,6 +15,7 @@ Site.refreshReference = async () => {
   ref.fetched_at = new Date().toISOString();
   await FD.idb.set('ref:' + uid(), ref);
   FD.settings.duplicate_window_minutes = ref.duplicate_window_minutes;
+  if (Array.isArray(ref.locations) && FD.me) { FD.me.locations = ref.locations; await FD.idb.set('me', { user: FD.me, settings: FD.settings }).catch(() => {}); }   // keep the user's locations current
   if (Site.current === 'home' && FD.me) Site.go('home');   // refresh the 'offline data' line
   return ref;
 };
@@ -113,8 +114,23 @@ Site.localDuplicate = async (truckId, locationId) => {
   const ref = await Site.getRef(); const win = (ref ? ref.duplicate_window_minutes : FD.settings.duplicate_window_minutes) * 60000; const since = Date.now() - win;
   let best = null;
   for (const r of await Site.queue()) if (r.status !== 'rejected' && r.truck_id === truckId && r.location_id === locationId && Date.parse(r.client_recorded_at) >= since && (!best || r.client_recorded_at > best.at)) best = { at: r.client_recorded_at, where: 'this device' };
-  if (ref) for (const r of ref.recent) if (r.truck_id === truckId && Date.parse(r.confirmed_at_utc) >= since && (!best || r.confirmed_at_utc > best.at)) best = { at: r.confirmed_at_utc, where: 'last synchronization' };
+  if (ref) for (const r of ref.recent) if (r.truck_id === truckId && (r.location_id === undefined || r.location_id === locationId) && Date.parse(r.confirmed_at_utc) >= since && (!best || r.confirmed_at_utc > best.at)) best = { at: r.confirmed_at_utc, where: 'last synchronization' };
   return best;
+};
+
+// ---------- the user's locations (a user may be assigned to several and picks where they are at each scan) ----------
+Site.myLocations = () => {
+  if (FD.me && Array.isArray(FD.me.locations) && FD.me.locations.length) return FD.me.locations;
+  return FD.me && FD.me.assigned_location_id ? [{ id: FD.me.assigned_location_id, name: FD.me.location_name, is_active: true }] : [];
+};
+Site.locationNames = () => Site.myLocations().map((l) => l.name).join(', ') || '—';
+Site.lastLocation = () => { const id = Number(localStorage.getItem('loc:' + uid())); return Site.myLocations().find((l) => l.id === id) || null; };
+Site.rememberLocation = (id) => { try { localStorage.setItem('loc:' + uid(), String(id)); } catch { /* storage full or blocked */ } };
+// After a QR code is read: with one location go straight to confirmation, otherwise ask where the user is first.
+Site.afterScan = (token) => {
+  const locs = Site.myLocations();
+  if (locs.length > 1) return Site.go('pickloc', { token });
+  return Site.go('confirm', { token, location_id: locs.length ? locs[0].id : undefined });
 };
 
 // ---------- views ----------
@@ -124,7 +140,8 @@ Site.go = (name, arg) => { Site.current = name; FD.renderSite(name, arg); };
 Site.views.home = async (box) => {
   const ref = await Site.getRef();
   box.append(h('div', { class: 'card center' },
-    h('p', { class: 'muted' }, 'Delivery location'), h('h2', { class: 'loc' }, FD.me.location_name || '—'),
+    h('p', { class: 'muted' }, Site.myLocations().length > 1 ? 'Your delivery locations' : 'Delivery location'), h('h2', { class: 'loc' }, Site.locationNames()),
+    Site.myLocations().length > 1 ? h('p', { class: 'muted small' }, 'After scanning a truck you choose the location you are at.') : null,
     h('button', { class: 'btn primary big', onclick: () => Site.go('scan') }, 'Scan Truck QR Code'),
     h('p', { class: 'muted small' }, ref ? `Offline data last updated ${FD.fmtTime(ref.fetched_at)}` : 'Offline data has not been downloaded yet. Stay connected for a moment so it can be prepared.')));
   if (!ref && Site.reachable !== false) Site.refreshReference().then(() => Site.renderStatus()).catch(() => {});
@@ -134,7 +151,7 @@ Site.views.scan = async (box, arg) => {
   const video = h('video', { class: 'video', muted: true, playsinline: true }), msg = h('div');
   let stop = null, handled = false;
   const leave = () => { if (stop) stop(); Site.go('home'); };
-  box.append(h('div', { class: 'card' }, h('h2', {}, 'Scan truck QR code'), h('p', { class: 'muted' }, `Location: ${FD.me.location_name}. Point the camera at the QR label on the truck.`), arg && arg.error ? FD.alert(arg.error) : null,
+  box.append(h('div', { class: 'card' }, h('h2', {}, 'Scan truck QR code'), h('p', { class: 'muted' }, Site.myLocations().length > 1 ? 'Point the camera at the QR label on the truck. You choose your location next.' : `Location: ${Site.locationNames()}. Point the camera at the QR label on the truck.`), arg && arg.error ? FD.alert(arg.error) : null,
     h('div', { class: 'viewfinder' }, video, h('div', { class: 'frame' })), msg, h('button', { class: 'btn big', onclick: leave }, 'Cancel')));
   FD.stopScanner = () => { if (stop) stop(); };
   try {
@@ -142,23 +159,33 @@ Site.views.scan = async (box, arg) => {
       if (handled) return; handled = true;
       const token = Site.extractToken(text);
       if (!token) { Site.go('scan', { error: 'That QR code is not a truck label from this system. Try again.' }); return; }
-      Site.go('confirm', { token });
+      Site.afterScan(token);
     });
   } catch (e) { FD.clear(msg).append(FD.alert(e.message)); }
 };
 
-Site.resolve = async (token) => {
+// Where are you? Shown after a QR code is read when the user has more than one location.
+Site.views.pickloc = async (box, { token }) => {
+  const last = Site.lastLocation();
+  box.append(h('div', { class: 'card' }, h('h2', {}, 'Where are you?'), h('p', { class: 'muted' }, 'Choose the location you are at now. The delivery is recorded there.'),
+    h('div', { class: 'locpick' }, Site.myLocations().map((l) => h('button', { class: 'btn big' + (last && last.id === l.id ? ' primary last' : ''), disabled: !l.is_active, onclick: () => { Site.rememberLocation(l.id); Site.go('confirm', { token, location_id: l.id }); } },
+      l.name + (l.is_active ? '' : ' (deactivated)') + (last && last.id === l.id ? ' – last used' : '')))),
+    h('button', { class: 'btn big', onclick: () => Site.go('scan') }, 'Cancel')));
+};
+
+Site.resolve = async (token, locationId) => {
   const ref = await Site.getRef();
   const hash = ref && crypto.subtle ? await FD.sha256(token) : null;
-  const cached = ref && hash ? ref.trucks.find((t) => t.snapshot.token_hash === hash) : null;
+  const cached = ref && hash ? ref.trucks.find((t) => t.snapshot.token_hash === hash && (locationId === undefined || t.snapshot.location_id === locationId)) : null;
   let info, mode;
   try {
-    info = await FD.api('POST', '/api/scan', { token }); mode = 'online'; Site.reachable = true;
+    info = await FD.api('POST', '/api/scan', { token, location_id: locationId }); mode = 'online'; Site.reachable = true;
   } catch (e) {
+    if (e.code === 'location_not_assigned') { try { const me = await FD.api('GET', '/api/me'); FD.me = me.user; await FD.idb.set('me', { user: me.user, settings: me.settings }); } catch { /* keep the old list */ } }
     if (!e.network) throw e;
     Site.reachable = false;
     if (!ref) throw new Error('The server cannot be reached and this device has no offline data yet. Reconnect and try again.');
-    if (!cached) throw new Error('This QR code is not in the offline data stored on this device. It may be unknown, deactivated, or added recently. Reconnect to the server to check.');
+    if (!cached) throw new Error('This QR code is not in the offline data stored on this device for this location. It may be unknown, deactivated, or added recently. Reconnect to the server to check.');
     const s = cached.snapshot; mode = 'offline';
     const sh = FD.shiftOf(new Date().toISOString()), nm = s.v >= 2 ? s[sh + '_driver_name'] : undefined;   // older cached data has no driver information
     info = { truck_code: s.truck_code, display_name: cached.display_name, material: s.material_name, unit: s.unit, capacity: fmtMilli(s.capacity_milli), location: { id: s.location_id, name: s.location_name }, duplicate_warning: null,
@@ -172,10 +199,10 @@ Site.resolve = async (token) => {
   return { info, mode, cached, warn };
 };
 
-Site.views.confirm = async (box, { token }) => {
+Site.views.confirm = async (box, { token, location_id }) => {
   FD.clear(box).append(h('p', { class: 'boot' }, 'Identifying truck…'));
   let r;
-  try { r = await Site.resolve(token); } catch (e) {
+  try { r = await Site.resolve(token, location_id); } catch (e) {
     FD.clear(box).append(h('div', { class: 'card' }, FD.alert(e.message), h('button', { class: 'btn primary big', onclick: () => Site.go('scan') }, 'Scan another truck'), h('button', { class: 'btn big', onclick: () => Site.go('home') }, 'Back')));
     return;
   }
@@ -184,7 +211,7 @@ Site.views.confirm = async (box, { token }) => {
     if (busy) return; busy = true; btn.disabled = true; FD.clear(errBox);
     try {
       if (mode === 'online') {
-        try { const res = await FD.api('POST', '/api/deliveries', { token, client_record_id: recordId }); return Site.go('result', res.scan ? { kind: 'trip', info, res } : { kind: 'confirmed', info, delivery: res.delivery, already: res.already_recorded }); }
+        try { const res = await FD.api('POST', '/api/deliveries', { token, client_record_id: recordId, location_id }); return Site.go('result', res.scan ? { kind: 'trip', info, res } : { kind: 'confirmed', info, delivery: res.delivery, already: res.already_recorded }); }
         catch (e) { if (!e.network) throw e; Site.reachable = false; /* fall through to offline queue; same ID keeps this idempotent */ }
       }
       if (!cached) throw new Error('The server could not be reached and this truck is not in the offline data. Please try again when connected.');
@@ -197,15 +224,18 @@ Site.views.confirm = async (box, { token }) => {
     } catch (e) { errBox.append(FD.alert(e.message)); busy = false; btn.disabled = false; }
   };
   const errBox = h('div'), isTrip = !!info.trip;
+  // With several locations, show where this will be recorded and let the user change it before confirming.
+  const locBar = Site.myLocations().length > 1 ? h('div', { class: 'row between' }, h('span', {}, 'Recording at: ', h('strong', {}, info.location.name)), h('button', { class: 'btn small', onclick: () => Site.go('pickloc', { token }) }, 'Change location')) : null;
+  const panel = h('div', {}, locBar, errBox);   // errBox is cleared on each try; the location line stays
   const btn = h('button', { class: 'btn primary big', onclick: doConfirm }, isTrip ? (info.trip.offline ? 'Save scan' : info.trip.step.kind === 'entry' ? 'Confirm Entry' : 'Confirm Exit') : 'Confirm Delivery');
-  if (isTrip) { FD.clear(box).append(Site.tripCard(info, mode, errBox, btn)); return; }
+  if (isTrip) { FD.clear(box).append(Site.tripCard(info, mode, panel, btn)); return; }
   FD.clear(box).append(h('div', { class: 'card' }, h('h2', {}, 'Confirm delivery'),
     mode === 'offline' ? FD.alert('You are offline. The truck details come from data saved on this device and have not been checked with the server. The delivery will be saved here and sent when the connection returns.', 'warn') : null,
     warn ? FD.alert(`Recent delivery: this truck was already confirmed at this location at ${FD.fmtTime(warn.at)} (from ${warn.where}). Only continue if this is a different trip.${mode === 'offline' ? ' Offline, only deliveries known to this device can be checked.' : ''}`, 'warn') : null,
     h('dl', { class: 'facts' }, h('dt', {}, 'Truck'), h('dd', {}, info.truck_code + (info.display_name ? ` – ${info.display_name}` : '')), h('dt', {}, 'Material'), h('dd', {}, info.material),
       h('dt', {}, 'Quantity (full load)'), h('dd', { class: 'qty' }, `${info.capacity} ${info.unit}`), h('dt', {}, 'Location'), h('dd', {}, info.location.name),
       h('dt', {}, 'Shift'), h('dd', {}, `${FD.shiftLabel(info.shift)} shift`), h('dt', {}, 'Driver'), h('dd', {}, info.driver === undefined ? 'Known after synchronization' : info.driver ? info.driver.name : 'No driver assigned for this shift')),
-    errBox, btn, h('button', { class: 'btn big', onclick: () => Site.go('scan') }, 'Cancel')));
+    panel, btn, h('button', { class: 'btn big', onclick: () => Site.go('scan') }, 'Cancel')));
 };
 
 Site.views.result = async (box, a) => {
@@ -238,7 +268,7 @@ Site.views.sync = async (box) => {
   const out = h('div'); const syncBtn = h('button', { class: 'btn primary big', onclick: async () => { syncBtn.disabled = true; await Site.ping(); if (!Site.reachable) { out.append(FD.alert('The server cannot be reached right now. Your records are safe on this device and will sync when it is reachable.', 'warn')); syncBtn.disabled = false; return; } await Site.sync(); await Site.refreshReference().catch(() => {}); Site.go('sync'); } }, 'Sync now');
   box.append(h('div', { class: 'card' }, h('h2', {}, 'Synchronization status'),
     h('dl', { class: 'facts' }, h('dt', {}, 'Pending'), h('dd', {}, String(by('pending').length)), h('dt', {}, 'Synchronized'), h('dd', {}, String(by('synced').length)), h('dt', {}, 'Rejected'), h('dd', {}, String(by('rejected').length)),
-      h('dt', {}, 'Offline data'), h('dd', {}, ref ? `Ready (updated ${FD.fmtTime(ref.fetched_at)}, ${ref.trucks.length} trucks)` : 'Not ready – connect to download'), h('dt', {}, 'Last successful sync'), h('dd', {}, Site.lastSyncAt ? FD.fmtTime(Site.lastSyncAt) : '—')),
+      h('dt', {}, 'Offline data'), h('dd', {}, ref ? `Ready (updated ${FD.fmtTime(ref.fetched_at)}, ${new Set(ref.trucks.map((t) => t.snapshot.truck_id)).size} trucks)` : 'Not ready – connect to download'), h('dt', {}, 'Last successful sync'), h('dd', {}, Site.lastSyncAt ? FD.fmtTime(Site.lastSyncAt) : '—')),
     Site.lastError ? FD.alert(Site.lastError) : null, out, syncBtn),
     by('rejected').length ? h('div', { class: 'card' }, h('h3', {}, 'Rejected records'), h('p', { class: 'muted' }, 'These were not accepted by the server. A copy is available to administrators. They stay here until you dismiss them.'),
       FD.table([{ label: 'Date', render: (r) => FD.fmtDate(r.client_recorded_at) }, { label: 'Time', render: (r) => FD.fmtClock(r.client_recorded_at) }, { label: 'Truck', key: 'truck_code' }, { label: 'Reason', key: 'reason' },
@@ -247,7 +277,7 @@ Site.views.sync = async (box) => {
 };
 
 Site.views.account = async (box) => {
-  box.append(h('div', { class: 'card' }, h('h2', {}, 'Account'), h('dl', { class: 'facts' }, h('dt', {}, 'Name'), h('dd', {}, FD.me.name), h('dt', {}, 'Username'), h('dd', {}, FD.me.username), h('dt', {}, 'Location'), h('dd', {}, FD.me.location_name)),
+  box.append(h('div', { class: 'card' }, h('h2', {}, 'Account'), h('dl', { class: 'facts' }, h('dt', {}, 'Name'), h('dd', {}, FD.me.name), h('dt', {}, 'Username'), h('dd', {}, FD.me.username), h('dt', {}, Site.myLocations().length > 1 ? 'Locations' : 'Location'), h('dd', {}, Site.locationNames())),
     h('button', { class: 'btn big', onclick: () => FD.passwordDialog() }, 'Change password'), h('button', { class: 'btn big danger', onclick: () => FD.logout() }, 'Sign out')));
 };
 

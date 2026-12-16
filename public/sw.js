@@ -1,6 +1,6 @@
 'use strict';
 // Caches the application shell only. API calls are never cached; offline data lives in IndexedDB.
-const CACHE = 'fd-shell-v4';
+const CACHE = 'fd-shell-v5';
 const SHELL = ['/', '/style.css', '/lib.js', '/site.js', '/admin.js', '/main.js', '/vendor/jsQR.js', '/manifest.webmanifest', '/icon.svg'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => {

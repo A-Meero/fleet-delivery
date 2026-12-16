@@ -64,19 +64,29 @@ FD.alert = (msg, kind = 'error') => h('div', { class: 'alert ' + kind, role: kin
 FD.clear = (el) => { while (el.firstChild) el.removeChild(el.firstChild); return el; };
 
 // Generic modal form. fields: [{name,label,type,options:[[value,label]],value,required,hint}]
+// type 'checkboxes': several choices from options; value is an array, and the submitted value is an array of the checked option values (strings).
 FD.modal = function modal(title, fields, onSubmit, { submitText = 'Save', extra } = {}) {
   const dlg = h('dialog', { class: 'modal' });
   const err = h('div'); const inputs = {};
   const form = h('form', { method: 'dialog', class: 'form', onsubmit: async (e) => {
     e.preventDefault(); FD.clear(err); btn.disabled = true;
     const vals = {};
-    for (const f of fields) { const i = inputs[f.name]; vals[f.name] = f.type === 'checkbox' ? i.checked : i.value; }
+    for (const f of fields) { const i = inputs[f.name]; vals[f.name] = f.type === 'checkbox' ? i.checked : f.type === 'checkboxes' ? [...i.querySelectorAll('input:checked')].map((x) => x.value) : i.value; }
+    const missing = fields.find((f) => f.type === 'checkboxes' && f.required && !vals[f.name].length);
+    if (missing) { err.append(FD.alert(`${missing.label}: choose at least one.`)); btn.disabled = false; return; }
     try { await onSubmit(vals); dlg.close(); dlg.remove(); } catch (ex) { err.append(FD.alert(ex.message)); btn.disabled = false; }
   } });
   const btn = h('button', { class: 'btn primary', type: 'submit' }, submitText);
   form.append(h('h2', {}, title));
   for (const f of fields) {
     let i;
+    if (f.type === 'checkboxes') {
+      const on = new Set((f.value || []).map(String));
+      i = h('div', { class: 'checks', role: 'group', 'aria-label': f.label }, (f.options || []).map(([v, l]) => h('label', { class: 'check' }, h('input', { type: 'checkbox', value: v, checked: on.has(String(v)) }), h('span', {}, l))));
+      inputs[f.name] = i;
+      form.append(h('div', { class: 'field' }, h('span', { class: 'fieldlabel' }, f.label), i, f.hint ? h('small', { class: 'muted' }, f.hint) : null));
+      continue;
+    }
     if (f.type === 'select') i = h('select', { name: f.name }, (f.options || []).map(([v, l]) => h('option', { value: v }, l)));
     else if (f.type === 'checkbox') i = h('input', { type: 'checkbox', name: f.name });
     else i = h('input', { type: f.type || 'text', name: f.name, autocomplete: f.type === 'password' ? 'new-password' : 'off', step: f.step, inputmode: f.inputmode });

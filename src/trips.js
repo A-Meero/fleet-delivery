@@ -67,8 +67,8 @@ function makeTrips(db, cfg, audit, svc) {
   }
 
   // What the site user sees after scanning (no writes).
-  function preview(user, truck) {
-    const loc = svc.userLocation(user), at = clock().toISOString(), d = decide(truck, loc.id, at), i = stepInfo(d, at);
+  function preview(user, truck, locationId) {
+    const loc = svc.userLocation(user, locationId), at = clock().toISOString(), d = decide(truck, loc.id, at), i = stepInfo(d, at);
     return { route_name: d.kind === 'next' ? d.run.route_name_snapshot : d.route.name,
       step: { number: d.k + 1, of: d.steps.length, kind: i.step.kind, stop_number: i.step.stop_number, stop_name: i.step.location_name },
       starts_new_trip: d.kind !== 'next', closes_unfinished_trip: d.kind === 'restart', previous_scan_at_utc: i.prevAt, elapsed_seconds: i.elapsed,
@@ -128,11 +128,11 @@ function makeTrips(db, cfg, audit, svc) {
   const existingResult = (s) => { const run = db.prepare('SELECT * FROM trip_runs WHERE id=?').get(s.run_id); return resultOf({ run, scan: s, deliveryId: run.delivery_id, finished: run.status === 'completed' && s.step_index === JSON.parse(run.steps_json).length - 1, restarted: false }, true); };
 
   // Online confirmation of the next step.
-  function confirm(user, { qr_token, client_record_id }) {
+  function confirm(user, { qr_token, client_record_id, location_id }) {
     if (!ID_RE.test(typeof client_record_id === 'string' ? client_record_id : '')) throw bad('client_record_id is invalid');
     const prior = getScan(client_record_id);
     if (prior) { if (prior.scanned_by_user_id !== user.id) throw new HttpError(409, 'This confirmation ID belongs to another user', 'id_conflict'); return existingResult(prior); }
-    const loc = svc.userLocation(user), truck = svc.truckByToken(qr_token);
+    const loc = svc.userLocation(user, location_id), truck = svc.truckByToken(qr_token);
     svc.checkTruckUsable(truck);
     if (!loc.is_active) throw new HttpError(409, `Location "${loc.name}" is deactivated.`, 'location_inactive');
     const at = clock().toISOString();
@@ -187,7 +187,7 @@ function makeTrips(db, cfg, audit, svc) {
     const truck = svc.truckById(s.truck_id);
     if (!truck || !db.prepare('SELECT 1 FROM locations WHERE id=?').get(s.location_id)) return reject('Referenced truck or location no longer exists');
     const at = new Date(atMs).toISOString();
-    const note = user.assigned_location_id !== s.location_id ? `Captured at "${s.location_name}"; user is now assigned to a different location.` : null;
+    const note = !svc.isAssigned(user.id, s.location_id) ? `Captured at "${s.location_name}"; user is no longer assigned to that location.` : null;
     try {
       const res = commit(decide(truck, s.location_id, at), { truck, user, at, clientRecordId: cid, origin: 'offline', clientAt: at, snap: s, reviewNote: note });
       retryHeld(truck.id);

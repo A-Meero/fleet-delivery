@@ -169,6 +169,37 @@ describe('browser end-to-end', { timeout: 240000 }, () => {
     await ctx.close();
   });
 
+  test('multiple locations: admin ticks a second location; the site user picks where they are before confirming', async () => {
+    const adm = await newPage(); await login(adm.page, 'admin');
+    await adm.page.click('.admin-nav a:has-text("Users")');
+    await adm.page.locator('tr:has-text("site2")').locator('button:has-text("Edit")').click();
+    assert.ok(await adm.page.locator('dialog label.check:has-text("Site B") input').isChecked());
+    await adm.page.locator('dialog label.check:has-text("Site A") input').check();
+    await adm.page.click('dialog button:has-text("Save")');
+    await adm.page.waitForSelector('td:has-text("Site A, Site B")', { timeout: T });
+    await adm.ctx.close();
+
+    const { page, ctx } = await newPage({ viewport: { width: 390, height: 780 } });
+    await login(page, 'site2'); await page.waitForSelector('text=Scan Truck QR Code', { timeout: T });
+    assert.ok(await page.locator('text=Your delivery locations').isVisible());
+    await page.click('text=Scan Truck QR Code');
+    await page.waitForSelector('h2:has-text("Where are you?")', { timeout: T });
+    await page.click('.locpick button:has-text("Site A")');
+    await page.waitForSelector('h2:has-text("Confirm delivery")', { timeout: T });
+    assert.equal(await page.locator('dt:text-is("Location") + dd').innerText(), 'Site A');
+    await page.click('button:has-text("Change location")');                          // change of mind before confirming
+    await page.waitForSelector('.locpick button.last:has-text("Site A")', { timeout: T });   // last used is highlighted
+    await page.click('.locpick button:has-text("Site B")');
+    await page.waitForSelector('h2:has-text("Confirm delivery")', { timeout: T });
+    assert.equal(await page.locator('dt:text-is("Location") + dd').innerText(), 'Site B');
+    const uid2 = f.db.prepare("SELECT id FROM users WHERE username='site2'").get().id;
+    await page.click('button:has-text("Confirm Delivery")');
+    await page.waitForSelector('h2:has-text("Delivery confirmed")', { timeout: T });
+    const row = f.db.prepare('SELECT location_id FROM deliveries WHERE confirmed_by_user_id=? ORDER BY id DESC').get(uid2);
+    assert.equal(row.location_id, f.locB.id);
+    await ctx.close();
+  });
+
   test('UI never renders stray "null"/"undefined" text', async () => {
     const { page, ctx } = await newPage();
     await login(page, 'site1'); await page.waitForSelector('text=Scan Truck QR Code', { timeout: T });

@@ -33,9 +33,18 @@ function makeDeliveries(db, cfg, audit) {
       WHERE d.truck_id=? AND d.location_id=? AND d.is_deleted=0 AND d.confirmed_at_utc >= ? ORDER BY d.confirmed_at_utc DESC LIMIT 1`).get(truckId, locationId, since) || null;
   }
 
-  function userLocation(user) {
-    const loc = db.prepare('SELECT * FROM locations WHERE id=?').get(user.assigned_location_id);
-    if (!loc) throw new HttpError(409, 'No location is assigned to your account. Contact an administrator.', 'no_location');
+  // Every location the user is assigned to (the main one plus any extra ones), by name.
+  const userLocations = (userId) => db.prepare(`SELECT * FROM locations WHERE id IN (SELECT location_id FROM user_locations WHERE user_id=@u
+    UNION SELECT assigned_location_id FROM users WHERE id=@u AND assigned_location_id IS NOT NULL) ORDER BY name`).all({ u: userId });
+  const isAssigned = (userId, locationId) => userLocations(userId).some((l) => l.id === locationId);
+  // The location a scan happens at: the one the user picked (it must be one of theirs). Without a pick, the user's main location.
+  function userLocation(user, locationId) {
+    const all = userLocations(user.id);
+    if (!all.length) throw new HttpError(409, 'No location is assigned to your account. Contact an administrator.', 'no_location');
+    if (locationId === undefined || locationId === null || locationId === '') return all.find((l) => l.id === user.assigned_location_id) || all[0];
+    const id = typeof locationId === 'number' || (typeof locationId === 'string' && /^\d{1,12}$/.test(locationId)) ? Number(locationId) : NaN;
+    const loc = all.find((l) => l.id === id);
+    if (!loc) throw new HttpError(403, 'You are not assigned to that location. Choose one of your locations.', 'location_not_assigned');
     return loc;
   }
   function checkTruckUsable(truck) {
@@ -53,8 +62,8 @@ function makeDeliveries(db, cfg, audit) {
       duplicate_warning: dup ? { confirmed_at_utc: dup.confirmed_at_utc, confirmed_by: dup.confirmed_by, origin: dup.origin, window_minutes: windowMinutes() } : null };
   }
 
-  function scan(user, token) {
-    const loc = userLocation(user);
+  function scan(user, token, locationId) {
+    const loc = userLocation(user, locationId);
     const truck = truckByToken(token);
     checkTruckUsable(truck);
     if (!loc.is_active) throw new HttpError(409, `Location "${loc.name}" is deactivated. Contact an administrator.`, 'location_inactive');
@@ -71,14 +80,14 @@ function makeDeliveries(db, cfg, audit) {
   const isUniqueErr = isConstraint;
 
   // Online confirmation: every authoritative value comes from the server.
-  function confirmOnline(user, { qr_token, client_record_id }) {
+  function confirmOnline(user, { qr_token, client_record_id, location_id }) {
     if (!ID_RE.test(client_record_id || '')) throw bad('client_record_id is invalid');
     const prior = getByClientId(client_record_id);
     if (prior) {
       if (prior.confirmed_by_user_id !== user.id) throw new HttpError(409, 'This confirmation ID belongs to another user', 'id_conflict');
       return { delivery: summary(prior), already_recorded: true };
     }
-    const loc = userLocation(user);
+    const loc = userLocation(user, location_id);
     const truck = truckByToken(qr_token);
     checkTruckUsable(truck);
     if (truck.route_id) throw new HttpError(409, `${truck.truck_code} runs a trip route; scans are recorded as trip steps.`, 'trip_truck');
@@ -97,11 +106,11 @@ function makeDeliveries(db, cfg, audit) {
   const summary = (d) => ({ id: d.id, client_record_id: d.client_record_id, truck_code: d.truck_code_snapshot, material: d.material_name_snapshot,
     quantity: fmtQty(d.quantity_milli), unit: d.unit, confirmed_at_utc: d.confirmed_at_utc, origin: d.origin, sync_status: d.sync_status, shift: d.shift, driver: d.driver_name_snapshot });
 
-  // Reference data for offline use: signed per-truck snapshots bound to this user+location.
+  // Reference data for offline use: signed snapshots, one per truck and per location of this user (the phone picks the one for where the user is).
   function reference(user) {
-    const loc = userLocation(user);
+    const main = userLocation(user), locs = userLocations(user.id);
     const issued = nowIso();
-    const trucks = db.prepare(TRUCK_Q + ' WHERE t.is_active=1 AND m.is_active=1').all().map((t) => {
+    const trucks = db.prepare(TRUCK_Q + ' WHERE t.is_active=1 AND m.is_active=1').all().flatMap((t) => locs.map((loc) => {
       const dm = driverFor(t.id, 'morning'), dn = driverFor(t.id, 'night');
       const snapshot = { v: 3, truck_id: t.id, truck_code: t.truck_code, material_id: t.material_type_id, material_name: t.material_name, unit: t.unit,
         capacity_milli: t.capacity_milli, token_hash: sha256(t.qr_token), user_id: user.id, location_id: loc.id, location_name: loc.name, issued_at: issued,
@@ -110,10 +119,11 @@ function makeDeliveries(db, cfg, audit) {
       // Unsigned hint for the phone (the server re-checks everything): minimum minutes between entry and exit at this user's stop.
       const gap = t.route_id ? db.prepare("SELECT min_minutes FROM route_stops WHERE route_id=? AND location_id=? AND scan_mode='both' ORDER BY position LIMIT 1").get(t.route_id, loc.id) : null;
       return { snapshot, sig: sign(snapshot), display_name: t.display_name, trip_hint: t.route_id ? { min_gap_minutes: gap && gap.min_minutes ? gap.min_minutes : null } : null };
-    });
+    }));
     const since = new Date(Date.now() - 24 * 3600000).toISOString();
-    const recent = db.prepare('SELECT truck_id, confirmed_at_utc FROM deliveries WHERE location_id=? AND is_deleted=0 AND confirmed_at_utc>=?').all(loc.id, since);
-    return { location: { id: loc.id, name: loc.name, code: loc.code, is_active: !!loc.is_active }, trucks, recent, duplicate_window_minutes: windowMinutes(), server_time_utc: issued };
+    const recent = db.prepare(`SELECT truck_id, location_id, confirmed_at_utc FROM deliveries WHERE location_id IN (${locs.map(() => '?').join(',')}) AND is_deleted=0 AND confirmed_at_utc>=?`).all(...locs.map((l) => l.id), since);
+    const locOut = (l) => ({ id: l.id, name: l.name, code: l.code, is_active: !!l.is_active });
+    return { location: locOut(main), locations: locs.map(locOut), trucks, recent, duplicate_window_minutes: windowMinutes(), server_time_utc: issued };
   }
 
   // Idempotent batch sync of offline records.
@@ -144,7 +154,7 @@ function makeDeliveries(db, cfg, audit) {
     const loc = db.prepare('SELECT id FROM locations WHERE id=?').get(s.location_id);
     const mat = db.prepare('SELECT id FROM material_types WHERE id=?').get(s.material_id);
     if (!truck || !loc || !mat) return reject('Referenced truck, location or material no longer exists');
-    const moved = user.assigned_location_id !== s.location_id;
+    const moved = !isAssigned(user.id, s.location_id);
     const now = nowIso();
     // Shift is decided by the server from the recorded time; the driver is the one in the signed snapshot for that shift (v1 snapshots carry none).
     const shift = shiftFor(new Date(at), cfg.timezone);
@@ -154,7 +164,7 @@ function makeDeliveries(db, cfg, audit) {
       const r = db.prepare(INSERT).run({ client_record_id: cid, truck_id: s.truck_id, location_id: s.location_id, material_type_id: s.material_id, q: s.capacity_milli, unit: s.unit,
         tc: s.truck_code, mn: s.material_name, user: user.id, at: new Date(at).toISOString(), client_at: new Date(at).toISOString(), now, origin: 'offline',
         driver_id: sd.id ?? null, driver_name: sd.name ?? null, shift,
-        sync_status: moved ? 'needs_review' : 'synced', note: moved ? `Captured at "${s.location_name}"; user is now assigned to a different location.` : null });
+        sync_status: moved ? 'needs_review' : 'synced', note: moved ? `Captured at "${s.location_name}"; user is no longer assigned to that location.` : null });
       db.prepare('DELETE FROM rejected_syncs WHERE client_record_id=? AND user_id=?').run(cid, user.id);
       return { client_record_id: cid, status: 'accepted', delivery_id: r.lastInsertRowid, sync_status: moved ? 'needs_review' : 'synced' };
     } catch (e) {
@@ -239,6 +249,6 @@ function makeDeliveries(db, cfg, audit) {
   }
 
   return { scan, confirmOnline, reference, sync, myRecent, correct, remove, windowMinutes, verifySnapshot, sign, summary,
-    truckByToken, truckById, userLocation, checkTruckUsable, driverFor, setTripHandler: (fn) => { tripHandler = fn; } };
+    truckByToken, truckById, userLocation, userLocations, isAssigned, checkTruckUsable, driverFor, setTripHandler: (fn) => { tripHandler = fn; } };
 }
 module.exports = { makeDeliveries };
