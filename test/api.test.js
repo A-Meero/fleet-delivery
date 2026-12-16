@@ -118,8 +118,12 @@ describe('online confirmation', async () => {
     assert.equal((await f.s.req('POST', '/api/scan', { token: 5 })).status, 404);
     assert.equal((await f.s.req('POST', '/api/scan', {})).status, 404);
   });
-  test('confirmation records full capacity; client-supplied quantity/location are ignored', async () => {
-    const r = await f.s.req('POST', '/api/deliveries', { token: f.token(f.truck.id), client_record_id: rid(), quantity: '1', location_id: f.locB.id });
+  test('confirmation records full capacity; client-supplied quantity is ignored and an unassigned location is refused', async () => {
+    const before = f.db.prepare('SELECT COUNT(*) c FROM deliveries').get().c;
+    const bad = await f.s.req('POST', '/api/deliveries', { token: f.token(f.truck.id), client_record_id: rid(), location_id: f.locB.id });
+    assert.equal(bad.status, 403); assert.equal(bad.data.code, 'location_not_assigned');
+    assert.equal(f.db.prepare('SELECT COUNT(*) c FROM deliveries').get().c, before);
+    const r = await f.s.req('POST', '/api/deliveries', { token: f.token(f.truck.id), client_record_id: rid(), quantity: '1' });
     assert.equal(r.status, 200);
     assert.equal(r.data.delivery.quantity, '30000'); assert.equal(r.data.delivery.unit, 'litres');
     const row = f.db.prepare('SELECT * FROM deliveries ORDER BY id DESC').get();

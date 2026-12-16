@@ -32,6 +32,13 @@ CREATE TABLE IF NOT EXISTS users (
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   CHECK (role = 'admin' OR assigned_location_id IS NOT NULL)
 );
+-- Locations a site user may work at (one user can be assigned to several). users.assigned_location_id stays as the user's main location and is always one of these.
+CREATE TABLE IF NOT EXISTS user_locations (
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  location_id INTEGER NOT NULL REFERENCES locations(id),
+  PRIMARY KEY (user_id, location_id)
+);
+CREATE INDEX IF NOT EXISTS ix_user_locations_loc ON user_locations(location_id);
 CREATE TABLE IF NOT EXISTS trucks (
   id INTEGER PRIMARY KEY,
   truck_code TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -208,6 +215,8 @@ function migrate(db, tz) {
   addColumn(db, 'trucks', 'route_id', 'route_id INTEGER REFERENCES routes(id)');
   addColumn(db, 'deliveries', 'trip_run_id', 'trip_run_id INTEGER REFERENCES trip_runs(id)');
   addColumn(db, 'deliveries', 'shift', "shift TEXT CHECK (shift IN ('morning','night'))");
+  // Users from before multi-location support keep their single location as their only assignment.
+  db.exec('INSERT OR IGNORE INTO user_locations(user_id, location_id) SELECT id, assigned_location_id FROM users WHERE assigned_location_id IS NOT NULL');
   // Old deliveries get a shift from their recorded time; their driver stays blank (it was never recorded).
   const rows = db.prepare('SELECT id, confirmed_at_utc FROM deliveries WHERE shift IS NULL').all();
   if (rows.length) db.transaction(() => { const up = db.prepare('UPDATE deliveries SET shift=? WHERE id=?'); for (const r of rows) up.run(shiftFor(r.confirmed_at_utc, tz), r.id); })();

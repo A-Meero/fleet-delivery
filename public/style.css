@@ -19,6 +19,8 @@ a{color:var(--brand)}
 .btn:disabled{opacity:.55;cursor:not-allowed}
 .form{display:grid;gap:.9rem}.form label,.filters label{display:grid;gap:.25rem;font-weight:600}.form label small{font-weight:400;color:var(--muted)}
 .form label.check,label.check{display:flex;align-items:center;gap:.5rem}.check input{width:22px;height:22px}
+.field{display:grid;gap:.35rem}.fieldlabel{font-weight:600}.checks{display:grid;gap:.3rem;max-height:240px;overflow:auto;padding:.4rem;border:1px solid #ccd;border-radius:8px}.checks label.check{font-weight:400}
+.locpick{display:grid;gap:.6rem}.locpick .btn.big{margin:0;justify-content:center}.locpick .btn.last{outline:3px solid #0f4c81;outline-offset:2px}
 input,select{font:inherit;padding:.6rem .7rem;border:1px solid #aab4bf;border-radius:8px;background:#fff;color:var(--ink);min-height:44px;width:100%}
 .filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.7rem;align-items:end;margin-bottom:.8rem}
 input[type=search]{margin:.6rem 0}
